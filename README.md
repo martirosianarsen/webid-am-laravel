@@ -29,6 +29,9 @@ it needs no stylesheet (`theme="light"` for light backgrounds, `plain class="…
 <x-webid::button return="/checkout" theme="light" />
 ```
 
+Once pressed, the button says that the sign-in is on its way (a spinner and "Connecting to webid…", or your own words
+in `busy="…"`) and takes no second press; back on the page it is itself again. Nothing to add to the page for it.
+
 With the Chat service on for the site (and the business subscribed to it), add the chat to the layout:
 
 ```blade
