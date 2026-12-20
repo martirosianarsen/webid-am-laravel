@@ -7,8 +7,10 @@ use Firebase\JWT\JWK;
 use Firebase\JWT\JWT;
 use Illuminate\Contracts\Cache\Repository as Cache;
 use Illuminate\Contracts\Session\Session;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory as Http;
 use RuntimeException;
+use Throwable;
 use UnexpectedValueException;
 
 /**
@@ -53,15 +55,47 @@ class Webid
         return $this->key;
     }
 
+    /** How long webid is not asked for its settings again after it did not answer, in seconds. */
+    private const DOWN_FOR = 30;
+
     /**
-     * webid's OpenID Connect settings (endpoints, keys), kept for an hour.
+     * webid's OpenID Connect settings (endpoints, keys), kept for an hour. When webid does not answer, the settings
+     * read last time are used, and webid is left alone for half a minute: the visitors after the first do not wait.
      *
      * @return array<string, mixed>
+     *
+     * @throws Unreachable when webid does not answer and its settings were never read
      */
     public function discovery(): array
     {
-        return $this->cache->remember('webid.discovery.'.md5($this->key()->issuer), 3600, fn (): array => $this->http
-            ->acceptJson()->timeout(10)->get($this->key()->issuer.'/.well-known/openid-configuration')->throw()->json());
+        $name = 'webid.discovery.'.md5($this->key()->issuer);
+        $settings = $this->cache->get($name);
+        if (is_array($settings)) {
+            return $settings;
+        }
+        $last = $this->cache->get($name.'.last');
+        if (! $this->cache->has($name.'.down')) {
+            try {
+                $settings = $this->http->acceptJson()->connectTimeout(3)->timeout(5)
+                    ->get($this->key()->issuer.'/.well-known/openid-configuration')->throw()->json();
+                if (! is_array($settings) || ! is_string($settings['authorization_endpoint'] ?? null)) {
+                    throw new UnexpectedValueException('Not webid\'s settings.');
+                }
+                $this->cache->put($name, $settings, 3600);
+                $this->cache->forever($name.'.last', $settings);
+
+                return $settings;
+            } catch (Throwable $exception) {
+                $this->cache->put($name.'.down', true, self::DOWN_FOR);
+                if (! is_array($last)) {
+                    throw new Unreachable($exception);
+                }
+            }
+        }
+        if (is_array($last)) {
+            return $last;
+        }
+        throw new Unreachable;
     }
 
     /**
@@ -125,7 +159,11 @@ class Webid
             return null;
         }
         $endpoint = $this->discovery()['webid_chat_token_endpoint'] ?? $this->key()->issuer.'/oauth/chat-token';
-        $response = $this->http->acceptJson()->timeout(10)->withToken($access)->post($endpoint);
+        try {
+            $response = $this->http->acceptJson()->timeout(10)->withToken($access)->post($endpoint);
+        } catch (ConnectionException $exception) {
+            throw new Unreachable($exception);
+        }
         if (! $response->successful() || ! is_string($response->json('chat_token'))) {
             return null;
         }
@@ -152,6 +190,9 @@ class Webid
         }
         try {
             $fresh = $this->tokenRequest(['grant_type' => 'refresh_token', 'refresh_token' => $tokens['refresh_token']]);
+        } catch (Unreachable $exception) {
+            // webid did not answer: the visitor's tokens stay, for the next try.
+            throw $exception;
         } catch (RuntimeException) {
             // webid no longer gives this site the visitor's data (or the visitor disconnected it): sign in again.
             $session->forget(self::SESSION_TOKENS);
@@ -164,13 +205,19 @@ class Webid
     }
 
     /**
-     * Where to send the visitor to sign out of webid too, coming back to the site. The address names the site
+     * Where to send the visitor to sign out of webid too, coming back to the site (null when webid has no such page
+     * or does not answer). The address names the site
      * (client_id), never the ID token: that would leave the person's data in browser history and server logs. webid
      * asks the person whether to sign out of webid as well.
      */
     public function logoutUrl(string $returnTo): ?string
     {
-        $endpoint = $this->discovery()['end_session_endpoint'] ?? null;
+        try {
+            $endpoint = $this->discovery()['end_session_endpoint'] ?? null;
+        } catch (Unreachable) {
+            // Signed out of the site all the same.
+            return null;
+        }
         if (! is_string($endpoint)) {
             return null;
         }
@@ -244,9 +291,14 @@ class Webid
      */
     private function tokenRequest(array $form): array
     {
-        $response = $this->http->asForm()->acceptJson()->timeout(10)
-            ->withBasicAuth(rawurlencode($this->key()->clientId), rawurlencode($this->key()->clientSecret))
-            ->post($this->discovery()['token_endpoint'], $form);
+        $endpoint = $this->discovery()['token_endpoint'];
+        try {
+            $response = $this->http->asForm()->acceptJson()->timeout(10)
+                ->withBasicAuth(rawurlencode($this->key()->clientId), rawurlencode($this->key()->clientSecret))
+                ->post($endpoint, $form);
+        } catch (ConnectionException $exception) {
+            throw new Unreachable($exception);
+        }
         if (! $response->successful() || ! is_string($response->json('access_token'))) {
             throw new RuntimeException('webid refused the request: '.($response->json('error_description') ?? $response->json('error') ?? $response->status()));
         }

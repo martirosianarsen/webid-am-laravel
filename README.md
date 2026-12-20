@@ -109,6 +109,14 @@ When your callback cannot make a user of the person (say, your users need an e-m
 throw: nobody is signed in, and the visitor is sent to `config('webid.home')` with your message in the session as
 `webid_error`.
 
+### When webid does not answer
+
+The site's pages keep answering. `/webid/login` and `/webid/connect` wait for webid at most five seconds and then
+send the visitor back to `webid.home` with `webid_error` in the session (`Webid\Laravel\Unreachable::MESSAGE`); for the
+next half a minute nobody waits at all. If webid's settings were read before, they are used and the visitor goes on
+to webid as usual. Signing out works without webid, and `/webid/token` answers 503 and leaves the visitor signed in.
+Your own calls (`places()`, `serviceToken()`) throw `Webid\Laravel\Unreachable`.
+
 ## Orders in the chat
 
 With the chat on, a customer signed in with webid sees their orders in the chat with you: the order number and where

@@ -11,6 +11,7 @@ use Illuminate\Support\Str;
 use Throwable;
 use Webid\Laravel\Events\Connected;
 use Webid\Laravel\Events\SignedIn;
+use Webid\Laravel\Unreachable;
 use Webid\Laravel\Users;
 use Webid\Laravel\Webid;
 
@@ -32,7 +33,23 @@ class WebidController extends Controller
         $this->keepReturn($request);
         $request->session()->forget(self::CONNECT);
 
-        return redirect()->away($this->webid->authorizationUrl($request->session(), route('webid.callback')));
+        return $this->toWebid($request);
+    }
+
+    /**
+     * On to webid's sign-in page. When webid does not answer, back to the site with webid_error in the session
+     * (Unreachable::MESSAGE) instead of an error page.
+     */
+    private function toWebid(Request $request): RedirectResponse
+    {
+        try {
+            return redirect()->away($this->webid->authorizationUrl($request->session(), route('webid.callback')));
+        } catch (Unreachable $exception) {
+            report($exception);
+            $request->session()->forget([self::CONNECT, 'webid.flow']);
+
+            return redirect(config('webid.home'))->with('webid_error', $exception->getMessage());
+        }
     }
 
     /**
@@ -49,7 +66,7 @@ class WebidController extends Controller
         $this->keepReturn($request);
         $request->session()->put(self::CONNECT, $user->getAuthIdentifier());
 
-        return redirect()->away($this->webid->authorizationUrl($request->session(), route('webid.callback')));
+        return $this->toWebid($request);
     }
 
     private function keepReturn(Request $request): void
@@ -142,7 +159,12 @@ class WebidController extends Controller
         $signIn = $request->session()->get(Webid::SESSION_SIGN_IN);
         $user = $request->user();
         $same = $user !== null && is_array($signIn) && (string) $user->getAttribute(config('webid.users.column')) === (string) ($signIn['sub'] ?? '');
-        $token = $same ? $this->webid->chatToken($request->session()) : null;
+        try {
+            $token = $same ? $this->webid->chatToken($request->session()) : null;
+        } catch (Unreachable $exception) {
+            // Still signed in: the page asks again later.
+            return response()->json(['message' => $exception->getMessage()], 503);
+        }
 
         return $token === null
             ? response()->json(['message' => 'Not signed in with webid.'], 401)
